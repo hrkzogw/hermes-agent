@@ -172,6 +172,22 @@ _MCP_HTTP_AVAILABLE = False
 _MCP_SAMPLING_TYPES = False
 _MCP_NOTIFICATION_TYPES = False
 _MCP_MESSAGE_HANDLER_SUPPORTED = False
+
+
+class _CompatMCPType:
+    """Tiny kwargs container used when optional MCP SDK types are unavailable."""
+
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+
+
+CreateMessageResult = _CompatMCPType
+CreateMessageResultWithTools = _CompatMCPType
+ErrorData = _CompatMCPType
+SamplingCapability = _CompatMCPType
+SamplingToolsCapability = _CompatMCPType
+TextContent = _CompatMCPType
+ToolUseContent = _CompatMCPType
 # Conservative fallback for SDK builds that don't export LATEST_PROTOCOL_VERSION.
 # Streamable HTTP was introduced by 2025-03-26, so this remains valid for the
 # HTTP transport path even on older-but-supported SDK versions.
@@ -706,10 +722,8 @@ class SamplingHandler:
 
     @staticmethod
     def _error(message: str, code: int = -1):
-        """Return ErrorData (MCP spec) or raise as fallback."""
-        if _MCP_SAMPLING_TYPES:
-            return ErrorData(code=code, message=message)
-        raise Exception(message)
+        """Return an MCP ErrorData-compatible object."""
+        return ErrorData(code=code, message=message)
 
     # -- Response building ---------------------------------------------------
 
@@ -3365,8 +3379,15 @@ def _kill_orphaned_mcp_children(include_active: bool = False) -> None:
         except (ProcessLookupError, PermissionError, OSError):
             pass
 
-    # Phase 2: Wait for graceful exit
-    _time.sleep(2)
+    # Phase 2: Wait for graceful exit. During final process teardown a second
+    # Ctrl-C can arrive here; keep cleanup quiet and escalate immediately
+    # instead of leaking a KeyboardInterrupt traceback to the terminal.
+    try:
+        _time.sleep(2)
+    except KeyboardInterrupt:
+        if not include_active:
+            raise
+        logger.debug("Interrupted while waiting for MCP children; escalating cleanup")
 
     # Phase 3: SIGKILL any survivors
     _sigkill = getattr(_signal, "SIGKILL", _signal.SIGTERM)

@@ -173,6 +173,37 @@ class TestStdioPidTracking:
         with _lock:
             assert fake_pid not in _orphan_stdio_pids
 
+    def test_final_shutdown_ignores_keyboardinterrupt_during_grace_wait(self, monkeypatch):
+        """A second Ctrl-C during final MCP cleanup should not print a traceback."""
+        from tools.mcp_tool import (
+            _kill_orphaned_mcp_children,
+            _orphan_stdio_pids,
+            _stdio_pids,
+            _lock,
+        )
+
+        fake_pid = 444555
+        fake_sigkill = 9
+        with _lock:
+            _orphan_stdio_pids.clear()
+            _stdio_pids.clear()
+            _stdio_pids[fake_pid] = "active-test-server"
+
+        monkeypatch.setattr(signal, "SIGKILL", fake_sigkill, raising=False)
+
+        with patch("tools.mcp_tool.os.kill") as mock_kill, \
+             patch("gateway.status._pid_exists", return_value=True), \
+             patch("time.sleep", side_effect=KeyboardInterrupt):
+            _kill_orphaned_mcp_children(include_active=True)
+
+        mock_kill.assert_any_call(fake_pid, signal.SIGTERM)
+        mock_kill.assert_any_call(fake_pid, fake_sigkill)
+        assert mock_kill.call_count == 2
+
+        with _lock:
+            assert fake_pid not in _stdio_pids
+            assert fake_pid not in _orphan_stdio_pids
+
 
 # ---------------------------------------------------------------------------
 # Fix 3: MCP reload timeout (cli.py)
