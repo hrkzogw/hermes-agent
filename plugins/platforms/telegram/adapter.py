@@ -291,6 +291,7 @@ from plugins.platforms.telegram.telegram_network import (
 from utils import atomic_replace, env_float, env_int
 
 _TELEGRAM_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+_EMAIL_REPLY_CANDIDATE_RE = re.compile(r"【(mr-([0-9a-f]{12}))】")
 _TELEGRAM_IMAGE_MIME_TO_EXT = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
@@ -883,6 +884,47 @@ class TelegramAdapter(BasePlatformAdapter):
         if (metadata or {}).get("notify"):
             return {}
         return {"disable_notification": True}
+
+    @staticmethod
+    def _email_reply_candidate_keyboard(content: str):
+        """Build safe reply-needed buttons for mr-* candidates in cron output."""
+        suffixes = list(
+            dict.fromkeys(
+                match.group(2) for match in _EMAIL_REPLY_CANDIDATE_RE.finditer(content)
+            )
+        )
+        if not suffixes:
+            return None
+        rows = [
+            [
+                InlineKeyboardButton(f"返信必要 {suffix[-4:]}", callback_data=f"mr:need:{suffix}"),
+                InlineKeyboardButton(f"返信不要 {suffix[-4:]}", callback_data=f"mr:skip:{suffix}"),
+            ]
+            for suffix in suffixes[:8]
+        ]
+        return InlineKeyboardMarkup(rows)
+
+    @staticmethod
+    def _email_reply_remaining_keyboard(message, decided_suffix: str):
+        """Remove only the decided candidate row from a shared keyboard."""
+        markup = getattr(message, "reply_markup", None)
+        rows = getattr(markup, "inline_keyboard", None)
+        if not isinstance(rows, (list, tuple)):
+            return None
+        remaining_rows = []
+        for row in rows:
+            if not isinstance(row, (list, tuple)):
+                continue
+            remaining = [
+                button
+                for button in row
+                if not str(getattr(button, "callback_data", "") or "").endswith(
+                    f":{decided_suffix}"
+                )
+            ]
+            if remaining:
+                remaining_rows.append(remaining)
+        return InlineKeyboardMarkup(remaining_rows) if remaining_rows else None
 
     def _is_callback_user_authorized(
         self,
@@ -4252,14 +4294,16 @@ class TelegramAdapter(BasePlatformAdapter):
         # Skip whitespace-only text to prevent Telegram 400 empty-text errors.
         if not content or not content.strip():
             return SendResult(success=True, message_id=None)
-        
+
+        candidate_keyboard = self._email_reply_candidate_keyboard(content)
+
         try:
             # Bot API 10.1 rich fast-path: send the raw agent markdown via
             # sendRichMessage so tables/task lists/etc. render natively. Falls
             # through to the legacy MarkdownV2 path on permanent/capability
             # errors or DM-topic routing skips; returns directly on success or
             # on a transient failure (which must NOT be legacy-resent).
-            if self._should_attempt_rich(content, metadata=metadata):
+            if candidate_keyboard is None and self._should_attempt_rich(content, metadata=metadata):
                 rich_result = await self._try_send_rich(chat_id, content, reply_to, metadata)
                 if rich_result is not None:
                     if rich_result.success:
@@ -4313,6 +4357,11 @@ class TelegramAdapter(BasePlatformAdapter):
                 _TimedOut = None  # type: ignore[assignment,misc]
 
             for i, chunk in enumerate(chunks):
+                reply_markup_kwargs = (
+                    {"reply_markup": candidate_keyboard}
+                    if candidate_keyboard is not None and i == len(chunks) - 1
+                    else {}
+                )
                 retried_thread_not_found = False
                 metadata_reply_to = self._metadata_reply_to_message_id(metadata)
                 private_dm_topic_send = self._is_private_dm_topic_send(chat_id, thread_id, metadata)
@@ -4368,6 +4417,7 @@ class TelegramAdapter(BasePlatformAdapter):
                                 **thread_kwargs,
                                 **self._link_preview_kwargs(),
                                 **self._notification_kwargs(metadata),
+                                **reply_markup_kwargs,
                             )
                         except Exception as md_error:
                             # Markdown parsing failed, try plain text
@@ -4382,6 +4432,7 @@ class TelegramAdapter(BasePlatformAdapter):
                                     **thread_kwargs,
                                     **self._link_preview_kwargs(),
                                     **self._notification_kwargs(metadata),
+                                    **reply_markup_kwargs,
                                 )
                             else:
                                 raise
@@ -6157,6 +6208,18 @@ class TelegramAdapter(BasePlatformAdapter):
             )
             return
 
+        # --- Email reply-candidate callbacks (mr:need|skip:<12 hex>) ---
+        if data.startswith("mr:"):
+            await self._handle_email_reply_triage_callback(
+                query,
+                data,
+                query_chat_id=query_chat_id,
+                query_chat_type=query_chat_type,
+                query_thread_id=query_thread_id,
+                query_user_name=query_user_name,
+            )
+            return
+
         # --- Exec approval callbacks (ea:choice:id) ---
         if data.startswith("ea:"):
             parts = data.split(":", 2)
@@ -6495,6 +6558,132 @@ class TelegramAdapter(BasePlatformAdapter):
                         answer, getattr(query.from_user, "id", "unknown"))
         except Exception as exc:
             logger.error("Failed to write update response from callback: %s", exc)
+
+    async def _handle_email_reply_triage_callback(
+        self,
+        query,
+        data: str,
+        *,
+        query_chat_id,
+        query_chat_type,
+        query_thread_id,
+        query_user_name,
+    ) -> None:
+        """Record an mr-* judgment; only the needed path requests a draft."""
+        match = re.fullmatch(r"mr:(need|skip):([0-9a-f]{12})", data)
+        if not match:
+            await query.answer(text="候補ボタンのデータが不正です。")
+            return
+        action, suffix = match.groups()
+        token = f"mr-{suffix}"
+
+        caller_id = str(getattr(query.from_user, "id", ""))
+        if not self._is_callback_user_authorized(
+            caller_id,
+            chat_id=query_chat_id,
+            chat_type=str(query_chat_type) if query_chat_type is not None else None,
+            thread_id=str(query_thread_id) if query_thread_id is not None else None,
+            user_name=query_user_name,
+        ):
+            await query.answer(text="このメール候補を操作する権限がありません。")
+            return
+
+        script_path = _Path.home() / ".hermes" / "scripts" / "email-reply-triage.py"
+        if not script_path.exists():
+            await query.answer(text="メール候補の処理スクリプトが見つかりません。")
+            logger.error("[%s] email reply triage script missing: %s", self.name, script_path)
+            return
+
+        judgment = "reply_needed" if action == "need" else "no_reply"
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                str(script_path),
+                "feedback",
+                token,
+                judgment,
+                "--reason",
+                "telegram_button",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=60)
+        except asyncio.TimeoutError:
+            if proc is not None:
+                try:
+                    proc.kill()
+                    await proc.communicate()
+                except Exception:
+                    pass
+            await query.answer(text="判断の記録がタイムアウトしました。もう一度お試しください。")
+            logger.error("[%s] email reply feedback timed out: %s", self.name, token)
+            return
+        except Exception as exc:
+            await query.answer(text="判断を記録できませんでした。")
+            logger.error(
+                "[%s] email reply feedback exception: token=%s error=%s",
+                self.name,
+                token,
+                exc,
+                exc_info=True,
+            )
+            return
+
+        if proc.returncode != 0:
+            stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+            safe_error = _redact_telegram_error_text(stderr_text)
+            await query.answer(text="判断を記録できませんでした。候補が期限切れの可能性があります。")
+            logger.error(
+                "[%s] email reply feedback failed: token=%s rc=%s stderr=%s",
+                self.name,
+                token,
+                proc.returncode,
+                safe_error,
+            )
+            return
+
+        user_display = getattr(query.from_user, "first_name", "User")
+        label = "返信が必要" if action == "need" else "返信不要"
+        await query.answer(text=f"{label}として記録しました。")
+        original_text = (query.message.text or "") if query.message else ""
+        remaining_keyboard = self._email_reply_remaining_keyboard(query.message, suffix)
+        try:
+            await query.edit_message_text(
+                text=f"{original_text}\n\n— {label}（{user_display}）",
+                reply_markup=remaining_keyboard,
+            )
+        except Exception:
+            pass
+
+        if action != "need" or query_chat_id is None:
+            return
+
+        from gateway.session import SessionSource
+
+        chat_type = str(query_chat_type or "dm").lower()
+        if chat_type == "private":
+            chat_type = "dm"
+        elif chat_type == "supergroup":
+            chat_type = "forum" if query_thread_id is not None else "group"
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id=str(query_chat_id),
+            chat_type=chat_type,
+            user_id=caller_id,
+            user_name=str(query_user_name or user_display),
+            thread_id=str(query_thread_id) if query_thread_id is not None else None,
+        )
+        event = MessageEvent(
+            text=(
+                f"返信する {token}\n"
+                "Telegramの「返信が必要」ボタンで判断済みです。元メール本文を確認して返信下書きを作ってください。"
+            ),
+            message_type=MessageType.TEXT,
+            source=source,
+            raw_message=query.message,
+            message_id=str(getattr(query.message, "message_id", "")) or None,
+        )
+        await self.handle_message(event)
 
     # Maps `gt:<verb>` -> (script-name, extra-args, success-label, is_state).
     # Scripts live in ~/.hermes/scripts/gmail-triage/. `arg` from the callback
