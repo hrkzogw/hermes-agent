@@ -99,6 +99,12 @@ test('resolves with a HERMES_BACKEND_READY port (headless `serve`)', async () =>
   assert.equal(await p, 43210)
 })
 
+test('replays a ready line captured before the waiter was attached', async () => {
+  const child = makeFakeChild()
+  const p = waitForDashboardPort(child, 1000, () => '', 'HERMES_BACKEND_READY port=45678\n')
+  assert.equal(await p, 45678)
+})
+
 test('parses the port even when the line arrives split across chunks', async () => {
   const child = makeFakeChild()
   const p = waitForDashboardPort(child, 1000)

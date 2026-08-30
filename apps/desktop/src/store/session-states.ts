@@ -110,6 +110,29 @@ export function liveSessionScopes(): Set<string> {
   return scopes
 }
 
+/** Reconstruct an exact owner route from the source scope recorded when the
+ * gateway emitted an event for a runtime. A scope-less event is intentionally
+ * not treated as local: in legacy mode the caller may use the ambient gateway,
+ * but registry mode must not guess an owner that was never tagged. */
+function sessionOwnerFromEventScope(sessionId: string): SessionOwnerRoute | undefined {
+  const scope = sessionScopeByRuntimeId.get(sessionId)
+
+  if (!scope || !scope.startsWith('conn:')) {
+    return undefined
+  }
+
+  const separator = scope.indexOf('::', 'conn:'.length)
+
+  if (separator <= 'conn:'.length) {
+    return undefined
+  }
+
+  const connectionId = scope.slice('conn:'.length, separator).trim()
+  const profile = scope.slice(separator + 2).trim() || 'default'
+
+  return connectionId ? { connectionId, profile } : undefined
+}
+
 // ── Owner hold across the create → foreground gap ───────────────────────────
 // A routed session.create returns a stored id on the owner's socket, but the
 // surface that will PIN that socket (the selected primary thread, or a tile)
@@ -983,6 +1006,8 @@ export function knownOwnerForSession(sessionId: null | string | undefined): Sess
   return (
     sessionTileOwnerRoute(storedSessionId) ??
     getSessionOwnerHint(storedSessionId) ??
+    sessionOwnerFromEventScope(sessionId) ??
+    sessionOwnerFromEventScope(storedSessionId) ??
     knownSessionOwner(ownerLookupSessionRows(), storedSessionId)
   )
 }
@@ -1073,7 +1098,18 @@ export function storedSessionIdForRuntimeId(sessionId: string): null | string {
   // Without this rung such ids fell straight to the ambient socket.
   const mirrored = $sessionStates.get()[sessionId]?.storedSessionId?.trim()
 
-  return mirrored || null
+  if (mirrored) {
+    return mirrored
+  }
+
+  // The primary session can receive its first blocking-input event before a
+  // session.info state patch has supplied the durable id. The active/selected
+  // pair is the renderer's exact main-pane binding; it is not an ambient
+  // profile guess and must not be used for background tiles.
+  const activeRuntimeId = $activeSessionId.get()
+  const selectedStoredSessionId = $selectedStoredSessionId.get()?.trim()
+
+  return sessionId === activeRuntimeId && selectedStoredSessionId ? selectedStoredSessionId : null
 }
 
 const BOT_CHAT_SCOPE_KEY = 'hermes.desktop.botChatSessions.v1'

@@ -2,7 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { $profiles } from '@/store/profile'
-import { _resetSessionOwnerHintsForTests, setSessionOwnerHint, setSessions } from '@/store/session'
+import {
+  $activeSessionId,
+  $selectedStoredSessionId,
+  _resetSessionOwnerHintsForTests,
+  setSessionOwnerHint,
+  setSessions
+} from '@/store/session'
 import { isSessionOwnerResolutionError } from '@/store/session-owner-resolution'
 import {
   $sessionTiles,
@@ -71,6 +77,18 @@ describe('storedSessionIdForRuntimeId', () => {
     expect(storedSessionIdForRuntimeId('rt-detached')).toBeNull()
 
     clearAllSessionStates()
+  })
+
+  it('maps the active main runtime to the selected stored id while its mirror is still unbound', () => {
+    // The first clarify/approval event can arrive before session.info has
+    // populated the mirror's storedSessionId. The active main pair is still
+    // authoritative; using it avoids treating the current session as an
+    // orphan in registry-topology mode.
+    $activeSessionId.set('rt-main')
+    $selectedStoredSessionId.set('stored-main')
+    publishSessionState('rt-main', createClientSessionState(null))
+
+    expect(storedSessionIdForRuntimeId('rt-main')).toBe('stored-main')
   })
 
   it('prefers the stored-id identity when one tile is stored-matched and another is runtime-matched', () => {

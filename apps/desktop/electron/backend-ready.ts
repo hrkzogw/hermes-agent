@@ -51,7 +51,12 @@ function resolvePortAnnounceTimeoutMs(env = process.env) {
  * on every terminal path — resolve, reject, or timeout — so repeated
  * backend spawns don't leak listener slots on the child.
  */
-function waitForDashboardPort(child, timeoutMs = resolvePortAnnounceTimeoutMs(), describeOutputTail = () => '') {
+function waitForDashboardPort(
+  child,
+  timeoutMs = resolvePortAnnounceTimeoutMs(),
+  describeOutputTail = () => '',
+  initialOutput = ''
+) {
   return new Promise((resolve, reject) => {
     let buf = ''
     let done = false
@@ -104,6 +109,14 @@ function waitForDashboardPort(child, timeoutMs = resolvePortAnnounceTimeoutMs(),
     child.stdout.on('data', onData)
     child.on('exit', onExit)
     child.on('error', onError)
+
+    // The caller may have attached a diagnostic tail before an asynchronous
+    // ownership probe.  A fast backend can announce its port during that
+    // probe, before this waiter is attached; replay the captured output so the
+    // ready line cannot be lost between spawn and listener registration.
+    if (initialOutput) {
+      onData(initialOutput)
+    }
   })
 }
 
@@ -189,6 +202,8 @@ function waitForDashboardPortAnnouncement(
   options: {
     /** Returns a formatted stdout/stderr tail suffix for exit errors (#93608). */
     describeOutputTail?: () => string
+    /** Output captured before this waiter was attached (fast-start replay). */
+    initialOutput?: string
     readyFile?: fs.PathOrFileDescriptor | null
     timeoutMs?: number
   } = {}
@@ -200,7 +215,7 @@ function waitForDashboardPortAnnouncement(
     return waitForDashboardReadyFile(options.readyFile, child, timeoutMs, describeOutputTail)
   }
 
-  return waitForDashboardPort(child, timeoutMs, describeOutputTail)
+  return waitForDashboardPort(child, timeoutMs, describeOutputTail, options.initialOutput ?? '')
 }
 
 export {

@@ -1081,9 +1081,11 @@ describe('knownOwnerForSession / requestForOwnedSession (#91684 client half)', (
     // Earlier suites leave profile-scoped tile buckets behind; pin the profile
     // BEFORE seeding tiles so the bucket subscriber cannot clobber the seed.
     $activeGatewayProfile.set('default')
+    clearAllSessionStates()
     $sessionTiles.set([])
   })
   afterEach(() => {
+    clearAllSessionStates()
     $sessionTiles.set([])
     setSessions([])
   })
@@ -1111,6 +1113,16 @@ describe('knownOwnerForSession / requestForOwnedSession (#91684 client half)', (
     setSessions([{ connection_id: 'source-b', id: 'stored-shared', profile: 'default' } as never])
 
     expect(knownOwnerForSession('stored-shared')).toEqual({ connectionId: 'source-b', profile: 'default' })
+  })
+
+  it('uses the exact gateway source scope for a UI runtime before a row or hint exists', () => {
+    // TUI/Desktop events use the short ui_session id as their session_id. The
+    // event fan-in has already tagged that id with the socket that emitted it;
+    // approval.respond must use that evidence instead of treating the id as an
+    // unknown session and failing closed.
+    recordSessionEventScope({ connectionId: 'local', profile: 'default', session_id: 'ui-approval' })
+
+    expect(knownOwnerForSession('ui-approval')).toEqual({ connectionId: 'local', profile: 'default' })
   })
 
   it('returns undefined (ambient) when no owner is known, and for null ids', () => {
