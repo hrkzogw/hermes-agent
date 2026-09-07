@@ -1,8 +1,8 @@
 """Prompt-size diagnostic: ``hermes prompt-size``.
 
-Builds a real inspection agent (so the numbers match what ships on the wire) but never makes a
-network call: dummy credentials force ``AIAgent.__init__`` down the direct-construction path, then
-``build_system_prompt_parts`` / ``agent.tools`` are inspected offline.
+Builds a fresh offline inspection agent, not a capture of an active session's wire request.
+Dummy credentials force the direct-construction path. Dynamic MCP discovery, provider memory,
+session-selected tools and already-loaded skills may differ from this construction snapshot.
 """
 
 from __future__ import annotations
@@ -47,8 +47,8 @@ def _tool_name(tool: Any) -> str:
 
 def _build_inspection_agent(platform: str) -> Any:
     """Offline AIAgent for prompt inspection: dummy ``api_key`` + ``base_url`` force the
-    direct-construction path (no provider auto-detection, no network); toolsets resolve the way
-    the gateway does so the breakdown matches a real session.
+    direct-construction path (no provider auto-detection, no model request). Desktop reuses its
+    runtime tool selector; dynamic session additions are not part of this offline snapshot.
     """
     from run_agent import AIAgent
     from hermes_cli.config import load_config
@@ -58,10 +58,19 @@ def _build_inspection_agent(platform: str) -> Any:
     cfg = load_config()
     model_cfg = cfg.get("model", {}) if isinstance(cfg.get("model"), dict) else {}
     agent_cfg = cfg.get("agent") or {}
+    if platform == "desktop":
+        # Desktop uses CLI configuration plus GUI tools and coding posture.
+        # Reuse its selector rather than inventing a hermes-desktop composite.
+        from tui_gateway.server import _load_enabled_toolsets
+        enabled_toolsets = _load_enabled_toolsets(platform=platform)
+        if enabled_toolsets is None:
+            raise ValueError("Desktop tool selection could not be resolved; inspection is incomplete")
+    else:
+        enabled_toolsets = sorted(_get_platform_tools(cfg, platform))
     return AIAgent(
         model=model_cfg.get("default") or model_cfg.get("model") or "",
         api_key="inspect-only", base_url="https://openrouter.ai/api/v1", quiet_mode=True, save_trajectories=False,
-        platform=platform, enabled_toolsets=sorted(_get_platform_tools(cfg, platform)),
+        platform=platform, enabled_toolsets=enabled_toolsets,
         disabled_toolsets=parse_config_string_list(agent_cfg.get("disabled_toolsets")) or None,
     )
 
@@ -181,6 +190,7 @@ def compute_prompt_breakdown(platform: str = "cli") -> Dict[str, Any]:
                             ("volatile (memory/profile/timestamp)", volatile))
     ]
     return {
+        "measurement_scope": "offline construction; not an active-session wire capture",
         "platform": platform,
         "model": getattr(agent, "model", "") or "",
         "system_prompt": _size(full),
@@ -200,6 +210,7 @@ def render_breakdown(data: Dict[str, Any]) -> str:
     tools = data["tools"]
     lines: List[str] = [
         f"Prompt-size breakdown (platform={data['platform']}, model={data['model'] or 'unset'})", "",
+        "  Scope: offline construction; dynamic MCP/memory/session additions may differ.", "",
         f"  System prompt total : {sp['bytes']:>8,} B  ({_fmt_kb(sp['bytes'])}, {sp['chars']:,} chars)", "",
         "  Major blocks:",
     ]
